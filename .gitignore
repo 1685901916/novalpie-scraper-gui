@@ -4,12 +4,17 @@ __pycache__/
 *.pyd
 
 .claude/
+.npm-cache/
 build/
+build*/
 dist/
+dist*/
 output/
 release/
+release/*.zip
 
 novalpie_auth_token.txt
+novalpie_cookies.txt
 novalpie_cookies.json
 novalpie_local_storage.json
 
