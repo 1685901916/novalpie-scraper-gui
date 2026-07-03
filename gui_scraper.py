@@ -50,6 +50,10 @@ JWT_BYTES_RE = re.compile(rb'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
 BROWSER_STORAGE_SUFFIXES = {'.log', '.ldb'}
 BROWSER_STORAGE_MAX_BYTES = 8 * 1024 * 1024
 AUTH_CHECK_PATH = '/api/users/me'
+IMAGE_DOWNLOAD_MAX_ATTEMPTS = 5
+IMAGE_DOWNLOAD_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+IMAGE_DOWNLOAD_WORKERS = 3
+NON_RETRYABLE_IMAGE_STATUS_CODES = {400, 401, 403, 404, 410}
 
 def save_auth_token_value(raw_token: str, path: Path = AUTH_TOKEN_FILE) -> str:
     token = (raw_token or '').strip()
@@ -418,9 +422,15 @@ class NovalpieScraper:
         saved_paths = []
         cover_path = None
         if cover_url:
-            cover_path = output_dir / f'{safe_title}_cover.jpg'
-            if self._download_binary(cover_url, cover_path, referer=context.detail_url):
+            downloaded_cover = self._download_image_content(cover_url, referer=context.detail_url)
+            if downloaded_cover:
+                cover_content, _cover_media_type, cover_extension = downloaded_cover
+                cover_path = output_dir / f'{safe_title}_cover.{cover_extension}'
+                cover_path.write_bytes(cover_content)
                 saved_paths.append(cover_path)
+                progress(f'封面下载完成: {cover_path.name}')
+            else:
+                progress('封面下载失败：EPUB 将不写入封面。')
         if export_txt:
             txt_path = output_dir / f'{safe_title}.txt'
             self._save_txt(title, contents, txt_path)
@@ -1112,11 +1122,16 @@ class NovalpieScraper:
         book.set_title(book_title)
         book.set_language('zh')
         book.add_author('novalpie')
+        cover_added = False
         if cover_path and cover_path.exists():
             try:
                 book.set_cover(cover_path.name, cover_path.read_bytes())
-            except Exception:
-                pass
+                cover_added = True
+                if progress:
+                    progress('EPUB 封面写入: 已写入')
+            except Exception as exc:
+                if progress:
+                    progress(f'EPUB 封面写入失败: {exc}')
         unique_images = []
         seen_image_urls = set()
         for chapter in chapters:
@@ -1127,15 +1142,15 @@ class NovalpieScraper:
                 seen_image_urls.add(image_url)
                 unique_images.append((image_url, chapter.get('url', '')))
         epub_chapters = []
-        spine = ['nav']
+        spine = ['cover', 'nav'] if cover_added else ['nav']
         image_items: Dict[str, str] = {}
         expected_images = sum(len(chapter.get('images') or []) for chapter in chapters)
         linked_images = 0
         failed_image_urls = set()
         if unique_images:
             if progress:
-                progress(f'EPUB 图片下载: {len(unique_images)} 个独立图片')
-            download_workers = min(4, len(unique_images))
+                progress(f'EPUB 图片下载: {len(unique_images)} 个独立图片，失败会自动重试')
+            download_workers = min(IMAGE_DOWNLOAD_WORKERS, len(unique_images))
             with ThreadPoolExecutor(max_workers=download_workers) as executor:
                 future_map = {
                     executor.submit(self._download_image_content, image_url, referer): (index, image_url)
@@ -1200,19 +1215,40 @@ class NovalpieScraper:
                 progress(f'图片失败: {url}')
         return {'expected': expected_images, 'linked': linked_images, 'assets': len(image_items), 'failed': failed_images}
 
-    def _download_image_content(self, url: str, referer: str) -> Optional[tuple[bytes, str, str]]:
-        try:
-            token = load_novalpie_auth_token().strip()
-            headers = {'User-Agent': USER_AGENT, 'Referer': referer}
-            if token:
-                headers['Authorization'] = f'Bearer {token}'
-            response = requests.get(url, headers=headers, cookies=load_novalpie_cookies(), timeout=45)
-            if response.ok and response.content:
-                media_type, extension = self._detect_image_type(response.content, response.headers.get('content-type', ''), url)
-                return response.content, media_type, extension
-        except Exception:
-            return None
+    def _download_image_content(self, url: str, referer: str, max_attempts: int = IMAGE_DOWNLOAD_MAX_ATTEMPTS) -> Optional[tuple[bytes, str, str]]:
+        attempts = max(1, int(max_attempts or 1))
+        for attempt in range(attempts):
+            response = None
+            try:
+                token = load_novalpie_auth_token().strip()
+                headers = {'User-Agent': USER_AGENT, 'Referer': referer}
+                if token:
+                    headers['Authorization'] = f'Bearer {token}'
+                response = requests.get(url, headers=headers, cookies=load_novalpie_cookies(), timeout=45)
+                if response.ok and response.content:
+                    media_type, extension = self._detect_image_type(response.content, response.headers.get('content-type', ''), url)
+                    return response.content, media_type, extension
+                status_code = getattr(response, 'status_code', 0) or 0
+                if status_code in NON_RETRYABLE_IMAGE_STATUS_CODES:
+                    return None
+            except Exception:
+                response = None
+            if attempt < attempts - 1:
+                time.sleep(self._image_retry_delay(attempt, response))
         return None
+
+    def _image_retry_delay(self, attempt: int, response=None) -> float:
+        retry_after = ''
+        try:
+            retry_after = response.headers.get('Retry-After', '') if response is not None else ''
+        except Exception:
+            retry_after = ''
+        try:
+            if retry_after:
+                return min(30.0, max(0.5, float(retry_after)))
+        except Exception:
+            pass
+        return IMAGE_DOWNLOAD_RETRY_DELAYS[min(attempt, len(IMAGE_DOWNLOAD_RETRY_DELAYS) - 1)]
 
     def _detect_image_type(self, content: bytes, content_type: str = '', url: str = '') -> tuple[str, str]:
         head = content[:16]

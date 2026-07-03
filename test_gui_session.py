@@ -297,6 +297,59 @@ class GuiAuthFlowTests(unittest.TestCase):
 
 
 class EpubImageTests(unittest.TestCase):
+    def test_download_image_content_retries_transient_failures(self):
+        scraper = gui_scraper.NovalpieScraper(gui_scraper.NovalpieSession(log=lambda message: None), log=lambda message: None)
+        jpeg = b"\xff\xd8\xff\xe0" + b"0" * 32
+        transient_response = SimpleNamespace(ok=False, status_code=503, content=b"", headers={})
+        success_response = SimpleNamespace(ok=True, status_code=200, content=jpeg, headers={"content-type": "image/jpeg"})
+
+        with patch.object(gui_scraper, "load_novalpie_auth_token", return_value="token"), \
+            patch.object(gui_scraper, "load_novalpie_cookies", return_value={}), \
+            patch.object(gui_scraper.requests, "get", side_effect=[TimeoutError("timeout"), transient_response, success_response]) as get, \
+            patch.object(gui_scraper.time, "sleep", return_value=None) as sleep:
+            result = scraper._download_image_content("https://example.com/image.file", "https://novalpie.cc/book/6/a")
+
+        self.assertEqual((jpeg, "image/jpeg", "jpg"), result)
+        self.assertEqual(3, get.call_count)
+        self.assertEqual(2, sleep.call_count)
+
+    def test_scrape_saves_cover_with_detected_extension_before_epub(self):
+        session = gui_scraper.NovalpieSession(log=lambda message: None)
+        session.driver = FakeDriver()
+        scraper = gui_scraper.NovalpieScraper(session, log=lambda message: None)
+        context = session.parse_context("https://novalpie.cc/book/6/")
+        chapters = [{"id": "a", "title": "A", "order": 0, "url": "https://novalpie.cc/book/6/a"}]
+        contents = [{"id": "a", "title": "A", "content": "alpha", "images": [], "order": 0, "url": "https://novalpie.cc/book/6/a"}]
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(session, "wait_until_ready", return_value=context), \
+                patch.object(scraper, "_extract_book_title", return_value="Book"), \
+                patch.object(scraper, "_extract_expected_count", return_value=1), \
+                patch.object(scraper, "_extract_cover_url", return_value="https://example.com/cover.file"), \
+                patch.object(scraper, "_collect_chapters", return_value=chapters), \
+                patch.object(scraper, "_fetch_all_chapters", return_value=contents), \
+                patch.object(scraper, "_download_image_content", return_value=(png, "image/png", "png")) as download_cover, \
+                patch.object(scraper, "_download_binary", return_value=False), \
+                patch.object(scraper, "_save_epub", return_value={"expected": 0, "linked": 0, "assets": 0, "failed": 0}) as save_epub:
+                scraper.scrape(
+                    "https://novalpie.cc/book/6/",
+                    Path(tmp),
+                    expected_chapters=0,
+                    workers=1,
+                    delay=0,
+                    export_txt=False,
+                    export_epub=True,
+                    export_json=False,
+                    progress=lambda message: None,
+                )
+
+            cover_path = save_epub.call_args.args[3]
+
+        download_cover.assert_called_once_with("https://example.com/cover.file", referer=context.detail_url)
+        self.assertEqual(".png", cover_path.suffix)
+        self.assertTrue(cover_path.name.endswith("_cover.png"))
+
     def test_epub_image_writer_dedupes_urls_and_links_all_placeholders(self):
         scraper = gui_scraper.NovalpieScraper(gui_scraper.NovalpieSession(log=lambda message: None), log=lambda message: None)
         chapters = [
@@ -337,6 +390,37 @@ class EpubImageTests(unittest.TestCase):
         self.assertEqual(2, chapter_html.count("<img "))
         self.assertTrue(any("EPUB 图片下载: 1" in message for message in messages))
         self.assertTrue(any("EPUB 图片进度: 1/1" in message for message in messages))
+
+    def test_epub_writer_embeds_cover_when_available(self):
+        scraper = gui_scraper.NovalpieScraper(gui_scraper.NovalpieSession(log=lambda message: None), log=lambda message: None)
+        chapters = [
+            {
+                "id": "a",
+                "title": "A",
+                "content": "alpha",
+                "images": [],
+                "url": "https://novalpie.cc/book/6/a",
+            }
+        ]
+        messages = []
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cover = root / "Book_cover.png"
+            cover.write_bytes(png)
+            output = root / "book.epub"
+
+            stats = scraper._save_epub("Book", chapters, output, cover_path=cover, progress=messages.append)
+
+            with zipfile.ZipFile(output) as archive:
+                names = archive.namelist()
+                opf = archive.read("EPUB/content.opf").decode("utf-8", errors="ignore")
+
+        self.assertEqual({"expected": 0, "linked": 0, "assets": 0, "failed": 0}, stats)
+        self.assertTrue(any(name.endswith("Book_cover.png") for name in names))
+        self.assertIn('idref="cover"', opf)
+        self.assertTrue(any("EPUB 封面写入: 已写入" in message for message in messages))
 
 
 class FastFetchTests(unittest.TestCase):
