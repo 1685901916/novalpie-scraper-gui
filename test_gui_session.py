@@ -391,6 +391,38 @@ class EpubImageTests(unittest.TestCase):
         self.assertTrue(any("EPUB 图片下载: 1" in message for message in messages))
         self.assertTrue(any("EPUB 图片进度: 1/1" in message for message in messages))
 
+    def test_epub_image_writer_serially_recovers_parallel_failures(self):
+        scraper = gui_scraper.NovalpieScraper(gui_scraper.NovalpieSession(log=lambda message: None), log=lambda message: None)
+        chapters = [
+            {
+                "id": "a",
+                "title": "A",
+                "content": "one\n[IMAGE_a_1]",
+                "images": [{"url": "https://example.com/flaky.file", "placeholder": "[IMAGE_a_1]"}],
+                "url": "https://novalpie.cc/book/6/a",
+            }
+        ]
+        jpeg = b"\xff\xd8\xff\xe0" + b"0" * 32
+        messages = []
+
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "book.epub"
+            with patch.object(scraper, "_download_image_content", side_effect=[None, (jpeg, "image/jpeg", "jpg")]) as download:
+                stats = scraper._save_epub("Book", chapters, output, cover_path=None, progress=messages.append)
+
+            with zipfile.ZipFile(output) as archive:
+                names = archive.namelist()
+                chapter_html = "\n".join(
+                    archive.read(name).decode("utf-8", errors="ignore")
+                    for name in names
+                    if name.endswith(".xhtml") and "chapter_" in name
+                )
+
+        self.assertEqual({"expected": 1, "linked": 1, "assets": 1, "failed": 0}, stats)
+        self.assertEqual(2, download.call_count)
+        self.assertIn("<img ", chapter_html)
+        self.assertTrue(any("EPUB 图片补拉" in message for message in messages))
+
     def test_epub_writer_embeds_cover_when_available(self):
         scraper = gui_scraper.NovalpieScraper(gui_scraper.NovalpieSession(log=lambda message: None), log=lambda message: None)
         chapters = [

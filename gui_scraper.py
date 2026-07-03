@@ -51,6 +51,7 @@ BROWSER_STORAGE_SUFFIXES = {'.log', '.ldb'}
 BROWSER_STORAGE_MAX_BYTES = 8 * 1024 * 1024
 AUTH_CHECK_PATH = '/api/users/me'
 IMAGE_DOWNLOAD_MAX_ATTEMPTS = 5
+IMAGE_DOWNLOAD_RECOVERY_ATTEMPTS = 8
 IMAGE_DOWNLOAD_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 IMAGE_DOWNLOAD_WORKERS = 3
 NON_RETRYABLE_IMAGE_STATUS_CODES = {400, 401, 403, 404, 410}
@@ -1147,18 +1148,19 @@ class NovalpieScraper:
         expected_images = sum(len(chapter.get('images') or []) for chapter in chapters)
         linked_images = 0
         failed_image_urls = set()
+        failed_image_refs = []
         if unique_images:
             if progress:
                 progress(f'EPUB 图片下载: {len(unique_images)} 个独立图片，失败会自动重试')
             download_workers = min(IMAGE_DOWNLOAD_WORKERS, len(unique_images))
             with ThreadPoolExecutor(max_workers=download_workers) as executor:
                 future_map = {
-                    executor.submit(self._download_image_content, image_url, referer): (index, image_url)
+                    executor.submit(self._download_image_content, image_url, referer): (index, image_url, referer)
                     for index, (image_url, referer) in enumerate(unique_images, start=1)
                 }
                 done_images = 0
                 for future in as_completed(future_map):
-                    index, image_url = future_map[future]
+                    index, image_url, referer = future_map[future]
                     done_images += 1
                     try:
                         downloaded = future.result()
@@ -1176,9 +1178,37 @@ class NovalpieScraper:
                         book.add_item(image_item)
                         image_items[image_url] = image_item.file_name
                     else:
-                        failed_image_urls.add(image_url)
+                        failed_image_refs.append((index, image_url, referer))
                     if progress:
                         progress(f'EPUB 图片进度: {done_images}/{len(unique_images)}')
+            if failed_image_refs:
+                if progress:
+                    progress(f'EPUB 图片补拉: {len(failed_image_refs)} 个失败图片，改用单线程慢速重试')
+                recovered = 0
+                for done_recovery, (index, image_url, referer) in enumerate(failed_image_refs, start=1):
+                    downloaded = self._download_image_content(
+                        image_url,
+                        referer,
+                        max_attempts=IMAGE_DOWNLOAD_RECOVERY_ATTEMPTS,
+                    )
+                    if downloaded:
+                        content, media_type, extension = downloaded
+                        image_name = f'img_{index:04d}.{extension}'
+                        image_item = epub.EpubItem(
+                            uid=image_name,
+                            file_name=f'images/{image_name}',
+                            media_type=media_type,
+                            content=content,
+                        )
+                        book.add_item(image_item)
+                        image_items[image_url] = image_item.file_name
+                        recovered += 1
+                    else:
+                        failed_image_urls.add(image_url)
+                    if progress:
+                        progress(f'EPUB 图片补拉进度: {done_recovery}/{len(failed_image_refs)}')
+                if recovered and progress:
+                    progress(f'EPUB 图片补拉成功: {recovered}/{len(failed_image_refs)} 个')
         for chapter_index, chapter in enumerate(chapters, start=1):
             item = epub.EpubHtml(title=chapter['title'], file_name=f'chapter_{chapter_index:04d}.xhtml', lang='zh')
             image_map = {}
