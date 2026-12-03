@@ -38,6 +38,27 @@ python gui_scraper.py
 4. 回到 GUI 点击“扫描普通浏览器 Token”
 5. 提示 Token 已通过网站校验后，点击“开始爬取”
 
+## 快速模式（推荐，比 GUI 快 10 倍以上）
+
+GUI 逐页渲染，241 章要十几分钟。快速模式直接吃站点接口 + 页面内解密，**241 章 / 68.7 万字实测 33 秒**。
+
+```powershell
+# 抓数据（产出 output/novalpie_<bookId>_progress.json）
+python scripts\novalpie_api_fast.py --book-id 349951 --workers 6 --show
+
+# 生成 TXT/EPUB（图片会下载并嵌入）
+python scripts\novalpie_create_epub.py --book-id 349951 --title "书名"
+```
+
+原理、踩过的坑和两个实现（Python 通用版 / 本机 Edge 复用版）见 [scripts/API_FAST.md](scripts/API_FAST.md)。
+
+要点：
+
+- `/api/novels/<id>/chapters` 拿目录，`/api/chapters/<id>/content?session=...` 拿正文，正文加密，用页面里的 `decryptChapterContent()` 解
+- 解密模块是懒加载的，必须先打开过阅读页；chunk 文件名带构建 hash，按能力探测而不是写死
+- 全书插图数量可以直接看目录接口的 `imageCount`，不用抓完再数
+- 封面在 `GET /api/novels/<id>` 的 `photo_url`
+
 ## 说明
 
 - 不要提交或分享你自己的 token、cookies
